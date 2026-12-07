@@ -1,164 +1,180 @@
-//! SigmaOS-kernel-cmdline — CLI over the persistent kernel store.
+//! SigmaOS-kernel-cmdline — kernel cmdline CLI.
 //!
 //! Commands:
-//!   kernel add <id> <name> [kind] [detail]
-//!   kernel list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   cmdline show                 Parse and display /proc/cmdline
+//!   cmdline get KEY              Print value of KEY (flags print KEY)
+//!   cmdline has KEY              Exit 0 if KEY present
+//!   cmdline set KEY VALUE        Edit options in boot entry file
+//!   cmdline set-flag KEY         Add bare flag to boot entry
+//!   cmdline remove KEY           Remove KEY from boot entry
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_KERNEL_CMDLINE_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/kernel-cmdline.db` (default `~/.local/state/...`).
+//! Boot entry: --entry FILE or first *.conf in
+//! $SIGMAOS_BOOT_ENTRIES_DIR (default /boot/loader/entries).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use kernel_cmdline::{Event, Kernel, KernelCmdline};
+use kernel_cmdline::{default_entries_dir, edit_entry_options, Cmdline};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("kernel-cmdline: {msg}");
+    eprintln!("sigmaos-kernel-cmdline: {msg}");
     ExitCode::FAILURE
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: kernel-cmdline [--store PATH] <command>\n\
+        "usage: sigmaos-kernel-cmdline <command> [--entry FILE]\n\
          \n\
          commands:\n\
-         \x20 kernel add <id> <name> [kind] [detail]\n\
-         \x20 kernel list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 show\n\
+         \x20 get KEY\n\
+         \x20 has KEY\n\
+         \x20 set KEY VALUE      (edits boot entry options)\n\
+         \x20 set-flag KEY\n\
+         \x20 remove KEY"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_KERNEL_CMDLINE_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/kernel-cmdline.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/kernel-cmdline.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("kernel-cmdline.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    for (i, a) in args.iter().enumerate() {
+        if a == flag {
+            return args.get(i + 1).cloned();
         }
     }
-    Ok((path, rest))
+    None
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn positional(args: &[String]) -> Vec<&str> {
+    let mut skip = false;
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a == "--entry" {
+            skip = true;
+            continue;
+        }
+        if a.starts_with('-') {
+            continue;
+        }
+        let _ = i;
+        out.push(a.as_str());
+    }
+    out
+}
+
+fn entry_path(args: &[String]) -> Result<PathBuf, String> {
+    if let Some(f) = flag_value(args, "--entry") {
+        return Ok(PathBuf::from(f));
+    }
+    let dir = default_entries_dir();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("read {}: {e}", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("conf"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("no .conf entries in {}", dir.display()))
+}
+
+fn proc_cmdline() -> Result<Cmdline, String> {
+    Cmdline::from_proc(std::path::Path::new("/proc/cmdline")).map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match KernelCmdline::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
+    let pos = positional(&args[1..]);
 
-    let mut dirty = false;
-    match cmd {
-        "kernel" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_kernel(Kernel {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match args[0].as_str() {
+        "show" => match proc_cmdline() {
+            Ok(c) => {
+                for (k, v) in &c.params {
+                    match v {
+                        Some(val) => println!("{k}={val}"),
+                        None => println!("{k}"),
+                    }
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for m in store.kernels() {
-                    println!("{}\t{}\t{}\t{}", m.id, m.name, m.kind, m.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+        "get" => {
+            let Some(key) = pos.first() else { usage() };
+            match proc_cmdline() {
+                Ok(c) => match c.get(key) {
+                    Some(v) => {
+                        println!("{v}");
+                        ExitCode::SUCCESS
+                    }
+                    None => {
+                        if c.has(key) {
+                            println!("{key}");
+                            ExitCode::SUCCESS
+                        } else {
+                            fail(format_args!("{key} not in cmdline"))
+                        }
+                    }
+                },
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+        }
+        "has" => {
+            let Some(key) = pos.first() else { usage() };
+            match proc_cmdline() {
+                Ok(c) => {
+                    if c.has(key) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
                 }
+                Err(e) => fail(e),
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("kernels: {}", store.kernel_count());
-            println!("events: {}", store.event_count());
+        }
+        "set" | "set-flag" | "remove" => {
+            let path = match entry_path(&args) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
+            let cmd = args[0].as_str();
+            let key = pos.first().copied().unwrap_or("");
+            let val = pos.get(1).copied().unwrap_or("");
+            if key.is_empty() {
+                return fail("missing KEY");
+            }
+            match edit_entry_options(&path, |c| match cmd {
+                "set" => {
+                    if val.is_empty() {
+                        return Err(kernel_cmdline::CmdlineError::Parse(
+                            "set needs VALUE".into(),
+                        ));
+                    }
+                    c.set(key, val)
+                }
+                "set-flag" => c.set_flag(key),
+                "remove" => {
+                    c.remove(key);
+                    Ok(())
+                }
+                _ => unreachable!(),
+            }) {
+                Ok(c) => {
+                    println!("updated {} → {}", path.display(), c.render());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

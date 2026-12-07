@@ -1,244 +1,279 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-kernel-cmdline: kernel cmdline component model.
+//! SigmaOS-kernel-cmdline: kernel command line parsing and editing.
 //!
-//! Real implementation: kernels, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses `/proc/cmdline` (and any cmdline text) into key=value /
+//! flag tokens, supports lookup/set/remove, serializes back
+//! canonically, and can edit the `options` line of systemd-boot
+//! `.conf` entries under a configurable entries dir
+//! (`SIGMAOS_BOOT_ENTRIES_DIR` or `/boot/loader/entries`).
 
 use std::collections::BTreeMap;
 use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Kernel {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
-pub enum KernelCmdlineError {
-    EmptyKernelName,
-    DuplicateKernel(String),
-    EmptyEventSubject,
-    /// Filesystem failure during store persistence.
+pub enum CmdlineError {
     Io(std::io::Error),
-    /// A malformed line in the store file (1-based line number).
-    CorruptLine(usize),
+    Parse(String),
+    InvalidKey(String),
 }
 
-impl fmt::Display for KernelCmdlineError {
+impl fmt::Display for CmdlineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyKernelName => write!(f, "kernel name must not be empty"),
-            Self::DuplicateKernel(id) => write!(f, "duplicate kernel {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
             Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Parse(m) => write!(f, "cmdline parse error: {m}"),
+            Self::InvalidKey(k) => write!(f, "invalid parameter name {k:?}"),
         }
     }
 }
 
-impl std::error::Error for KernelCmdlineError {}
+impl std::error::Error for CmdlineError {}
 
-pub struct KernelCmdline {
-    pub name: String,
-    kernels: BTreeMap<String, Kernel>,
-    events: BTreeMap<String, Event>,
+impl From<std::io::Error> for CmdlineError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
-impl KernelCmdline {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            kernels: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
+/// Parsed kernel command line.
+///
+/// Preserves order; `BOOT_IMAGE` and other space-free values are kept
+/// verbatim. Flags (no `=`) map to `Some("")`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Cmdline {
+    /// Ordered (key, Option<value>) pairs.
+    pub params: Vec<(String, Option<String>)>,
+}
 
-    pub fn add_kernel(&mut self, item: Kernel) -> Result<(), KernelCmdlineError> {
-        if item.name.trim().is_empty() {
-            return Err(KernelCmdlineError::EmptyKernelName);
-        }
-        let id = item.id.clone();
-        if self.kernels.contains_key(&id) {
-            return Err(KernelCmdlineError::DuplicateKernel(id.clone()));
-        }
-        self.kernels.insert(id, item);
-        Ok(())
-    }
+fn valid_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
 
-    pub fn kernel_count(&self) -> usize {
-        self.kernels.len()
-    }
-
-    pub fn get_kernel(&self, id: &str) -> Option<&Kernel> {
-        self.kernels.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), KernelCmdlineError> {
-        if event.subject.trim().is_empty() {
-            return Err(KernelCmdlineError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-
-    /// Iterate over stored kernels in id order.
-    pub fn kernels(&self) -> impl Iterator<Item = &Kernel> {
-        self.kernels.values()
-    }
-
-    /// Iterate over recorded events in id order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist kernels and events to `path` in a tab-separated text
-    /// format. Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for m in self.kernels.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&m.id),
-                flat(&m.name),
-                flat(&m.kind),
-                flat(&m.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load kernels and events previously written by
-    /// [`KernelCmdline::save_to`]. A missing file yields an empty store;
-    /// malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, KernelCmdlineError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(KernelCmdlineError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || KernelCmdlineError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_kernel(Kernel {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+impl Cmdline {
+    /// Parse cmdline text. Tokens are whitespace-separated; the first
+    /// token may be `BOOT_IMAGE=...`.
+    pub fn parse(text: &str) -> Result<Self, CmdlineError> {
+        let mut params = Vec::new();
+        for tok in text.split_whitespace() {
+            let (k, v) = match tok.split_once('=') {
+                Some((k, v)) => (k, Some(v.to_string())),
+                None => (tok, None),
+            };
+            if !valid_key(k) {
+                return Err(CmdlineError::Parse(format!("bad token {tok:?}")));
             }
+            params.push((k.to_string(), v));
         }
-        Ok(store)
+        Ok(Self { params })
     }
+
+    /// Read `/proc/cmdline` (override path via `path` param for tests).
+    pub fn from_proc(path: &Path) -> Result<Self, CmdlineError> {
+        Self::parse(&std::fs::read_to_string(path)?)
+    }
+
+    /// First value for `key`, if present.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| v.as_deref())
+    }
+
+    /// Whether `key` appears at all (flag or key=value).
+    pub fn has(&self, key: &str) -> bool {
+        self.params.iter().any(|(k, _)| k == key)
+    }
+
+    /// Set or replace `key=value`. The first occurrence is updated
+    /// in place (order preserved); duplicates are dropped; absent keys
+    /// are appended.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), CmdlineError> {
+        if !valid_key(key) {
+            return Err(CmdlineError::InvalidKey(key.to_string()));
+        }
+        let mut placed = false;
+        self.params.retain(|(k, v)| {
+            if k == key {
+                if !placed {
+                    placed = true;
+                    return true; // keep slot; value overwritten below
+                }
+                return false; // drop duplicates
+            }
+            true
+        });
+        if let Some(slot) = self.params.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = Some(value.to_string());
+        } else {
+            self.params.push((key.to_string(), Some(value.to_string())));
+        }
+        Ok(())
+    }
+
+    /// Set a bare flag (no `=`), same in-place semantics as [`Self::set`].
+    pub fn set_flag(&mut self, key: &str) -> Result<(), CmdlineError> {
+        if !valid_key(key) {
+            return Err(CmdlineError::InvalidKey(key.to_string()));
+        }
+        let mut placed = false;
+        self.params.retain(|(k, _)| {
+            if k == key {
+                if placed {
+                    return false;
+                }
+                placed = true;
+            }
+            true
+        });
+        if let Some(slot) = self.params.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = None;
+        } else {
+            self.params.push((key.to_string(), None));
+        }
+        Ok(())
+    }
+
+    /// Remove all occurrences of `key`.
+    pub fn remove(&mut self, key: &str) -> bool {
+        let before = self.params.len();
+        self.params.retain(|(k, _)| k != key);
+        self.params.len() != before
+    }
+
+    /// Serialize back to cmdline text.
+    pub fn render(&self) -> String {
+        self.params
+            .iter()
+            .map(|(k, v)| match v {
+                Some(val) => format!("{k}={val}"),
+                None => k.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// As a lookup map (first occurrence wins).
+    pub fn map(&self) -> BTreeMap<String, Option<String>> {
+        let mut m = BTreeMap::new();
+        for (k, v) in &self.params {
+            m.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        m
+    }
+}
+
+/// Path to a systemd-boot entries dir.
+pub fn default_entries_dir() -> PathBuf {
+    std::env::var_os("SIGMAOS_BOOT_ENTRIES_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/boot/loader/entries"))
+}
+
+/// Edit the `options` line of a boot entry `.conf` file: apply
+/// `mutate` to its parsed cmdline and rewrite the file. Other keys
+/// (title/linux/initrd) are preserved verbatim as lines.
+pub fn edit_entry_options(
+    path: &Path,
+    mutate: impl FnOnce(&mut Cmdline) -> Result<(), CmdlineError>,
+) -> Result<Cmdline, CmdlineError> {
+    let text = std::fs::read_to_string(path)?;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut cmdline = Cmdline::default();
+    let mut found_options = false;
+
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('+');
+        if line == "options" || line.starts_with("options ") || line.starts_with("options\t") {
+            let opts = line["options".len()..].trim();
+            cmdline = Cmdline::parse(opts)?;
+            found_options = true;
+            // Defer writing; will append at end in canonical position.
+            continue;
+        }
+        // Preserve +marker and comments.
+        out_lines.push(raw.to_string());
+    }
+    if !found_options {
+        return Err(CmdlineError::Parse(format!(
+            "{} has no options line",
+            path.display()
+        )));
+    }
+    mutate(&mut cmdline)?;
+    out_lines.push(format!("options {}", cmdline.render()));
+    std::fs::write(path, out_lines.join("\n") + "\n")?;
+    Ok(cmdline)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_kernel(id: &str, name: &str) -> Kernel {
-        Kernel {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn test_parse_real_cmdline() {
+        let c = Cmdline::parse("BOOT_IMAGE=/boot/vmlinuz root=UUID=abc ro quiet splash").unwrap();
+        assert_eq!(c.get("root"), Some("UUID=abc"));
+        assert!(c.has("quiet"));
+        assert!(c.get("quiet").is_none()); // flag, no value
     }
 
     #[test]
-    fn test_create() {
-        let m = KernelCmdline::new("KernelCmdline");
-        assert_eq!(m.name, "KernelCmdline");
-        assert_eq!(m.kernel_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn test_set_remove() {
+        let mut c = Cmdline::parse("ro quiet splash").unwrap();
+        c.set("root", "UUID=xyz").unwrap();
+        c.remove("splash");
+        let r = c.render();
+        assert!(r.contains("root=UUID=xyz"));
+        assert!(r.contains("quiet"));
+        assert!(!r.contains("splash"));
+        // set replaces
+        c.set("root", "UUID=other").unwrap();
+        assert_eq!(c.get("root"), Some("UUID=other"));
     }
 
     #[test]
-    fn test_add_kernel() {
-        let mut m = KernelCmdline::new("KernelCmdline");
-        m.add_kernel(sample_kernel("a1", "Alpha")).unwrap();
-        assert_eq!(m.kernel_count(), 1);
-        assert!(m.get_kernel("a1").is_some());
+    fn test_bad_key_rejected() {
+        let mut c = Cmdline::default();
+        assert!(c.set("bad key", "x").is_err());
+        assert!(c.set("", "x").is_err());
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = KernelCmdline::new("KernelCmdline");
-        assert!(m.add_kernel(sample_kernel("x", "   ")).is_err());
+    fn test_edit_entry_options() {
+        let dir = std::env::temp_dir().join(format!("sigmaos-kcmd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("test.conf");
+        std::fs::write(
+            &f,
+            "title Test\nlinux /vmlinuz\ninitrd /initrd.img\noptions root=UUID=old ro quiet\n",
+        )
+        .unwrap();
+        let c = edit_entry_options(&f, |c| {
+            c.set("root", "UUID=new")?;
+            c.set_flag("nomodeset")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(c.get("root"), Some("UUID=new"));
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains("title Test"));
+        assert!(text.contains("linux /vmlinuz"));
+        assert!(text.contains("options root=UUID=new ro quiet nomodeset"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = KernelCmdline::new("KernelCmdline");
-        m.add_kernel(sample_kernel("x", "One")).unwrap();
-        assert!(m.add_kernel(sample_kernel("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = KernelCmdline::new("KernelCmdline");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn test_proc_cmdline_parse() {
+        let dir = std::env::temp_dir().join(format!("sigmaos-kcmdp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("cmdline");
+        std::fs::write(&f, "BOOT_IMAGE=/vmlinuz root=/dev/sda1 rw\n").unwrap();
+        let c = Cmdline::from_proc(&f).unwrap();
+        assert_eq!(c.get("root"), Some("/dev/sda1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
