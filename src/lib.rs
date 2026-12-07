@@ -96,7 +96,7 @@ impl Cmdline {
             return Err(CmdlineError::InvalidKey(key.to_string()));
         }
         let mut placed = false;
-        self.params.retain(|(k, v)| {
+        self.params.retain(|(k, _v)| {
             if k == key {
                 if !placed {
                     placed = true;
