@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-kernel-cmdline — kernel cmdline CLI.
 //!
 //! Commands:
