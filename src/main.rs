@@ -22,9 +22,7 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-kernel-cmdline <command> [--entry FILE]\n\
+const USAGE: &str = "usage: sigmaos-kernel-cmdline <command> [--entry FILE]\n\
          \n\
          commands:\n\
          \x20 show\n\
@@ -32,9 +30,16 @@ fn usage() -> ! {
          \x20 has KEY\n\
          \x20 set KEY VALUE      (edits boot entry options)\n\
          \x20 set-flag KEY\n\
-         \x20 remove KEY"
-    );
+         \x20 remove KEY";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -92,7 +97,7 @@ fn proc_cmdline() -> Result<Cmdline, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        usage();
+        help();
     }
     let pos = positional(&args[1..]);
 
