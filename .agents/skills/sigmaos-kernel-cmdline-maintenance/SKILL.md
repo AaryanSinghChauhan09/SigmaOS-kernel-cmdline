@@ -1,6 +1,6 @@
 ---
 name: sigmaos-kernel-cmdline-maintenance
-description: Maintain SigmaOS-kernel-cmdline (system): kernel cmdline component
+description: "Maintain SigmaOS-kernel-cmdline (system): kernel cmdline component"
 ---
 
 # SigmaOS-kernel-cmdline Maintenance & Parity Skill
