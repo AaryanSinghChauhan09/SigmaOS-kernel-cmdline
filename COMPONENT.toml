@@ -7,7 +7,7 @@ description = "kernel command line parsing and editing"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-kernel-cmdline"]
 depends_on = []
 
 [maturity]
