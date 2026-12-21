@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** kernel cmdline component
+- **Description:** kernel command line parsing and editing
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-kernel-cmdline` · Version `0.1.0` · Kind `kernel_subsystem` · Category `Kernel`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

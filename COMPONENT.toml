@@ -3,7 +3,7 @@ name = "SigmaOS-kernel-cmdline"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "kernel cmdline component"
+description = "kernel command line parsing and editing"
 upstream = []
 
 [contract]
