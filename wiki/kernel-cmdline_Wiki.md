@@ -4,7 +4,7 @@ kernel cmdline component
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-kernel-cmdline`
 - **Maturity:** Implemented
 - **Language:** rust
 
