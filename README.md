@@ -1,6 +1,6 @@
 # SigmaOS-kernel-cmdline
 
-- **Description:** kernel cmdline component
+- **Description:** kernel command line parsing and editing
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~466 non-empty LOC
 - **Tests:** `tests/` present
