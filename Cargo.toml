@@ -3,7 +3,7 @@ name = "SigmaOS-kernel-cmdline"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS kernel-cmdline component - kernel_subsystem"
+description = "kernel command line parsing and editing"
 
 [lib]
 name = "kernel_cmdline"
